@@ -43,6 +43,7 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDur
 from px4_msgs.msg import OffboardControlMode
 from px4_msgs.msg import TrajectorySetpoint
 from px4_msgs.msg import VehicleStatus
+from px4_msgs.msg import VehicleLocalPosition
 
 
 class OffboardControl(Node):
@@ -70,10 +71,20 @@ class OffboardControl(Node):
             'fmu/out/vehicle_status',
             self.vehicle_status_callback,
             qos_profile_sub)
-        self.status_sub = self.create_subscription(
+        self.status_sub_v1 = self.create_subscription(
             VehicleStatus,
             'fmu/out/vehicle_status_v1',
             self.vehicle_status_callback,
+            qos_profile_sub)
+        self.local_pos_sub = self.create_subscription(
+            VehicleLocalPosition,
+            'fmu/out/vehicle_local_position',
+            self.local_position_callback,
+            qos_profile_sub)
+        self.local_pos_sub_v1 = self.create_subscription(
+            VehicleLocalPosition,
+            'fmu/out/vehicle_local_position_v1',
+            self.local_position_callback,
             qos_profile_sub)
         self.publisher_offboard_mode = self.create_publisher(OffboardControlMode, 'fmu/in/offboard_control_mode', qos_profile_pub)
         self.publisher_trajectory = self.create_publisher(TrajectorySetpoint, 'fmu/in/trajectory_setpoint', qos_profile_pub)
@@ -88,6 +99,13 @@ class OffboardControl(Node):
         # Note: no parameter callbacks are used to prevent sudden inflight changes of radii and omega
         # which would result in large discontinuities in setpoints
         self.theta = 0.0
+        self.local_pose = None  # (timestamp, x, y, z, heading) in NED
+        self.offboard_entry_ts = None
+        self.anchor = None  # (x, y, z, heading) captured on Offboard entry/re-entry
+        self.climb_rate = 1.0  # m/s
+        self.radius_rate = 0.5  # m/s
+        self.cur_z = 0.0
+        self.cur_radius = 0.0
         self.radius = self.get_parameter('radius').value
         self.omega = self.get_parameter('omega').value
         self.altitude = self.get_parameter('altitude').value
@@ -96,8 +114,16 @@ class OffboardControl(Node):
         # TODO: handle NED->ENU transformation
         print("NAV_STATUS: ", msg.nav_state)
         print("  - offboard status: ", VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        if (msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
+                and self.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD):
+            self.offboard_entry_ts = msg.timestamp
+            self.anchor = None
         self.nav_state = msg.nav_state
         self.arming_state = msg.arming_state
+
+    def local_position_callback(self, msg):
+        if msg.xy_valid and msg.z_valid:
+            self.local_pose = (msg.timestamp, float(msg.x), float(msg.y), float(msg.z), float(msg.heading))
 
     def cmdloop_callback(self):
         # Publish offboard control modes
@@ -107,15 +133,48 @@ class OffboardControl(Node):
         offboard_msg.velocity=False
         offboard_msg.acceleration=False
         self.publisher_offboard_mode.publish(offboard_msg)
-        if (self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD and self.arming_state == VehicleStatus.ARMING_STATE_ARMED):
+        if self.local_pose is None:
+            return
+        lp_ts, x, y, z, heading = self.local_pose
 
+        active = (self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
+                  and self.arming_state == VehicleStatus.ARMING_STATE_ARMED)
+        if not active:
+            self.anchor = None
+            self.theta = 0.0
+            self.cur_radius = 0.0
+            self.cur_z = min(z, 0.0)
             trajectory_msg = TrajectorySetpoint()
-            trajectory_msg.position[0] = self.radius * np.cos(self.theta)
-            trajectory_msg.position[1] = self.radius * np.sin(self.theta)
-            trajectory_msg.position[2] = -self.altitude
+            trajectory_msg.position = [x, y, z]
+            trajectory_msg.yaw = heading
             self.publisher_trajectory.publish(trajectory_msg)
+            return
 
+        if self.anchor is None:
+            # Wait for a fresh valid position sample after Offboard entry/re-entry
+            if self.offboard_entry_ts is not None and lp_ts < self.offboard_entry_ts:
+                return
+            self.anchor = (x, y, z, heading)
+            self.theta = 0.0
+            self.cur_radius = 0.0
+            self.cur_z = min(z, 0.0)
+        x0, y0, _, yaw0 = self.anchor
+
+        target_z = -self.altitude
+        step = self.climb_rate * self.dt
+        self.cur_z += max(-step, min(step, target_z - self.cur_z))
+        px, py = x0, y0
+
+        if abs(target_z - self.cur_z) <= 0.2:
+            self.cur_radius = min(self.radius, self.cur_radius + self.radius_rate * self.dt)
+            px = x0 + self.cur_radius * (np.cos(self.theta) - 1.0)
+            py = y0 + self.cur_radius * np.sin(self.theta)
             self.theta = self.theta + self.omega * self.dt
+
+        trajectory_msg = TrajectorySetpoint()
+        trajectory_msg.position = [float(px), float(py), float(self.cur_z)]
+        trajectory_msg.yaw = float(yaw0)
+        self.publisher_trajectory.publish(trajectory_msg)
 
 
 def main(args=None):
